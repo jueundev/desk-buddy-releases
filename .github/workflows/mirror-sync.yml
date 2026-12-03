@@ -1,0 +1,191 @@
+# 두 GitHub 계정(test-account-fsk, jueundev)에 있는 같은 이름 저장소를 양방향으로 맞춘다.
+# 양쪽 저장소에 이 파일이 똑같이 들어 있고, 각 쪽은 자기 쪽의 새 커밋, 태그, 릴리스를 상대에게 보낸다.
+# 필요한 비밀값: MIRROR_TOKEN = 상대 계정 저장소에 Contents, Workflows 쓰기 권한이 있는 fine-grained 토큰.
+# 강제 push는 하지 않고(fast-forward만), 양쪽이 갈라지면 실패로 알리며, 삭제는 전파하지 않는다.
+name: mirror-sync
+
+on:
+  push:
+  release:
+    types: [published, edited]
+  schedule:
+    - cron: "23 */6 * * *" # 이벤트를 놓쳤거나 워크플로가 없는 브랜치를 위한 안전망
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository_owner == 'jueundev' || github.repository_owner == 'test-account-fsk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 상대 계정 저장소로 보내기
+        env:
+          SELF: ${{ github.repository }}
+          PEER_OWNER: ${{ github.repository_owner == 'jueundev' && 'test-account-fsk' || 'jueundev' }}
+          GH_TOKEN: ${{ github.token }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -z "$MIRROR_TOKEN" ]; then
+            echo "::warning::MIRROR_TOKEN 비밀값이 없어 동기화를 건너뜁니다."
+            exit 0
+          fi
+          export PEER="$PEER_OWNER/${SELF#*/}"
+          set -euo pipefail
+          # 이 저장소(SELF)의 새 커밋, 태그, 릴리스를 상대 계정의 같은 이름 저장소(PEER)로 보낸다.
+          # 상대 쪽 변경은 상대 저장소에 있는 같은 워크플로가 이쪽으로 보내므로, 둘을 합치면 양방향이 된다.
+          # 안전장치: 강제 push 없음(fast-forward만), 양쪽이 갈라진 브랜치는 실패로 알림,
+          # 브랜치, 태그, 릴리스 삭제는 전파하지 않음(지울 때는 양쪽에서 지워야 다시 생기지 않음).
+          # env: SELF, PEER, GH_TOKEN(SELF 읽기), MIRROR_TOKEN(PEER 쓰기), EVENT_NAME, EVENT_ACTION, RELEASE_TAG, DRY_RUN
+          : "${SELF:?}" "${PEER:?}" "${GH_TOKEN:?}" "${MIRROR_TOKEN:?}"
+          DRY_RUN=${DRY_RUN:-0}
+          WORK=$(mktemp -d)
+          fail=0
+
+          run() { if [ "$DRY_RUN" = 1 ]; then echo "  [dry-run] $*" >&2; else "$@"; fi; }
+          peer_gh() { GH_TOKEN="$MIRROR_TOKEN" gh "$@"; }
+          b64() { printf 'x-access-token:%s' "$1" | base64 | tr -d '\n'; }
+          SELF_AUTH="AUTHORIZATION: basic $(b64 "$GH_TOKEN")"
+          PEER_AUTH="AUTHORIZATION: basic $(b64 "$MIRROR_TOKEN")"
+          if [ -n "${GITHUB_ACTIONS:-}" ]; then
+            echo "::add-mask::$(b64 "$GH_TOKEN")"; echo "::add-mask::$(b64 "$MIRROR_TOKEN")"
+          fi
+          git_self() { git -c credential.helper= -c "http.https://github.com/.extraheader=$SELF_AUTH" "$@"; }
+          git_peer() { git -c credential.helper= -c "http.https://github.com/.extraheader=$PEER_AUTH" "$@"; }
+
+          echo "== $SELF -> $PEER (event=${EVENT_NAME:-manual} ${EVENT_ACTION:-})"
+          if ! peer_gh api "repos/$PEER" --silent; then
+            echo "::error::MIRROR_TOKEN으로 $PEER 에 접근할 수 없습니다. 토큰 만료나 저장소 권한을 확인하세요."
+            exit 1
+          fi
+
+          # ---- 1. 브랜치와 태그 ---------------------------------------------------------
+          git init -q --bare "$WORK/repo.git"
+          cd "$WORK/repo.git"
+          git_self fetch -q --no-tags "https://github.com/$SELF.git" '+refs/heads/*:refs/self/heads/*' '+refs/tags/*:refs/self/tags/*'
+          git_peer fetch -q --no-tags "https://github.com/$PEER.git" '+refs/heads/*:refs/peer/heads/*' '+refs/tags/*:refs/peer/tags/*'
+
+          pushes=()
+          while read -r sha ref; do
+            b=${ref#refs/self/heads/}
+            if p=$(git rev-parse -q --verify "refs/peer/heads/$b"); then
+              if [ "$sha" = "$p" ]; then continue
+              elif git merge-base --is-ancestor "$p" "$sha"; then echo "branch $b: fast-forward ${p:0:7}..${sha:0:7}"; pushes+=("$sha:refs/heads/$b")
+              elif git merge-base --is-ancestor "$sha" "$p"; then echo "branch $b: 상대가 더 최신 (상대 워크플로가 이쪽으로 보냄)"
+              else echo "::error::branch $b 가 양쪽에서 서로 다르게 바뀌었습니다. 한쪽에서 병합한 뒤 push 하세요."; fail=1
+              fi
+            else
+              echo "branch $b: 새 브랜치"; pushes+=("$sha:refs/heads/$b")
+            fi
+          done < <(git for-each-ref --format='%(objectname) %(refname)' refs/self/heads/)
+
+          while read -r sha ref; do
+            t=${ref#refs/self/tags/}
+            if p=$(git rev-parse -q --verify "refs/peer/tags/$t"); then
+              [ "$sha" = "$p" ] || echo "::warning::tag $t 가 양쪽에서 다른 커밋을 가리킵니다. 덮어쓰지 않습니다."
+            else
+              echo "tag $t: 새 태그"; pushes+=("$sha:refs/tags/$t")
+            fi
+          done < <(git for-each-ref --format='%(objectname) %(refname)' refs/self/tags/)
+
+          if [ ${#pushes[@]} -gt 0 ]; then
+            if ! run git_peer push -q "https://github.com/$PEER.git" "${pushes[@]}"; then
+              echo "::error::$PEER 로 push 하지 못했습니다(상대가 동시에 바뀌었거나 토큰에 Contents/Workflows 쓰기 권한이 없음)."; fail=1
+            fi
+          else
+            echo "branches/tags: 보낼 것 없음"
+          fi
+          cd "$WORK"
+
+          # ---- 2. 릴리스와 첨부파일 -----------------------------------------------------
+          if [ "${EVENT_NAME:-}" = release ] && [ -n "${RELEASE_TAG:-}" ]; then
+            # 첨부파일 업로드가 끝날 때까지 목록이 20초 간격 두 번 연속 그대로일 때까지 기다린다(최대 10분).
+            prev=""; same=0
+            for _ in $(seq 1 30); do
+              cur=$(gh api "repos/$SELF/releases/tags/$RELEASE_TAG" --jq '[.assets[] | "\(.name)|\(.size)|\(.state)"] | sort | join(",")' 2>/dev/null || echo "?")
+              if [ "$cur" = "$prev" ] && [[ "$cur" != *"|open"* ]] && [[ "$cur" != *"|starter"* ]]; then same=$((same+1)); else same=0; fi
+              [ "$same" -ge 2 ] && break
+              prev=$cur; sleep 20
+            done
+          fi
+
+          latest=$(gh api "repos/$SELF/releases/latest" --jq .tag_name 2>/dev/null || true)
+          gh api "repos/$SELF/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft | not) | [.id, .tag_name, (.prerelease | tostring)] | @tsv' | tac > self.tsv
+          peer_gh api "repos/$PEER/releases?per_page=100" --paginate \
+            --jq '.[] | [.tag_name, .id, (.draft | tostring)] | @tsv' > peer.tsv
+
+          fetch_assets() { # $1=self release id, $2=dir, $3=file of asset names to skip
+            mkdir -p "$2"
+            while IFS=$'\t' read -r aid aname asize; do
+              [ -n "$aid" ] || continue
+              if [ -n "${3:-}" ] && grep -qxF "$aname" "$3"; then continue; fi
+              if [ "$DRY_RUN" = 1 ]; then : > "$2/$aname"; echo "  [dry-run] download $aname ($asize bytes)"; continue; fi
+              gh api -H "Accept: application/octet-stream" "repos/$SELF/releases/assets/$aid" > "$2/$aname"
+              [ "$(wc -c < "$2/$aname" | tr -d ' ')" = "$asize" ] || { echo "::error::첨부파일 $aname 크기가 다릅니다"; return 1; }
+            done < <(gh api "repos/$SELF/releases/$1" --jq '.assets[] | [.id, .name, .size] | @tsv')
+          }
+
+          nrel=0
+          while IFS=$'\t' read -r sid tag pre; do
+            [ -n "$sid" ] || continue
+            is_latest=false; [ "$tag" = "$latest" ] && is_latest=true
+            d="$WORK/rel/$sid"; mkdir -p "$d"
+            pline=$(awk -F'\t' -v t="$tag" '$1 == t { print; exit }' peer.tsv)
+
+            if [ -z "$pline" ]; then
+              echo "release $tag: 새 릴리스"; nrel=$((nrel+1))
+              gh api "repos/$SELF/releases/$sid" --template '{{if .body}}{{.body}}{{end}}' > "$d/body"
+              name=$(gh api "repos/$SELF/releases/$sid" --template '{{if .name}}{{.name}}{{end}}')
+              fetch_assets "$sid" "$d/assets" || { fail=1; continue; }
+              files=("$d"/assets/*); [ -e "${files[0]}" ] || files=()
+              # 초안으로 만들고 첨부를 다 올린 뒤 발행해서, 상대 쪽 발행 이벤트가 완성된 릴리스를 보게 한다.
+              if ! run peer_gh release create "$tag" -R "$PEER" --draft --verify-tag --title "${name:-$tag}" --notes "" "${files[@]}" >/dev/null; then
+                echo "::error::release $tag 를 $PEER 에 만들지 못했습니다(태그가 아직 없으면 다음 실행에서 다시 시도)."; fail=1; continue
+              fi
+              [ "$DRY_RUN" = 1 ] && continue
+              pid=$(peer_gh api "repos/$PEER/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\" and .draft) | .id" | head -1)
+              peer_gh api -X PATCH "repos/$PEER/releases/$pid" -F draft=false -F prerelease="$pre" \
+                -f name="$name" -F body=@"$d/body" -f make_latest="$is_latest" --silent
+              continue
+            fi
+
+            IFS=$'\t' read -r _ pid pdraft <<<"$pline"
+            # 상대 쪽에 빠진 첨부파일만 보낸다(같은 이름인데 크기가 다르면 덮어쓰지 않고 경고).
+            peer_gh api "repos/$PEER/releases/$pid" --jq '.assets[] | [.name, .size] | @tsv' > "$d/peer-assets.tsv"
+            cut -f1 "$d/peer-assets.tsv" > "$d/peer-names"
+            while IFS=$'\t' read -r aname asize; do
+              psize=$(awk -F'\t' -v n="$aname" '$1 == n { print $2; exit }' "$d/peer-assets.tsv")
+              [ -z "$psize" ] || [ "$psize" = "$asize" ] || echo "::warning::release $tag 의 $aname 크기가 양쪽에서 다릅니다. 덮어쓰지 않습니다."
+            done < <(gh api "repos/$SELF/releases/$sid" --jq '.assets[] | [.name, .size] | @tsv')
+            fetch_assets "$sid" "$d/missing" "$d/peer-names" || { fail=1; continue; }
+            missing=("$d"/missing/*)
+            if [ -e "${missing[0]}" ]; then
+              echo "release $tag: 빠진 첨부 ${#missing[@]}개 보냄"; nrel=$((nrel+1))
+              run peer_gh release upload "$tag" -R "$PEER" "${missing[@]}" || { echo "::error::release $tag 첨부 업로드 실패"; fail=1; }
+            fi
+            if [ "$pdraft" = true ]; then
+              echo "release $tag: 상대 쪽 초안을 발행"; nrel=$((nrel+1))
+              run peer_gh api -X PATCH "repos/$PEER/releases/$pid" -F draft=false -f make_latest="$is_latest" --silent
+            fi
+            # 이쪽에서 릴리스를 수정했을 때만 제목, 설명, 표시를 상대에 반영한다(서로 덮어쓰는 핑퐁 방지).
+            if [ "${EVENT_NAME:-}" = release ] && [ "${EVENT_ACTION:-}" = edited ] && [ "${RELEASE_TAG:-}" = "$tag" ]; then
+              gh api "repos/$SELF/releases/$sid" --template '{{if .body}}{{.body}}{{end}}' > "$d/body"
+              name=$(gh api "repos/$SELF/releases/$sid" --template '{{if .name}}{{.name}}{{end}}')
+              echo "release $tag: 수정 내용 반영"; nrel=$((nrel+1))
+              run peer_gh api -X PATCH "repos/$PEER/releases/$pid" -f name="$name" -F body=@"$d/body" \
+                -F prerelease="$pre" -f make_latest="$is_latest" --silent
+            fi
+          done < self.tsv
+          [ "$nrel" -gt 0 ] || echo "releases: 보낼 것 없음"
+
+          exit "$fail"
